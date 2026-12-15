@@ -1,0 +1,164 @@
+name: Videos Auto-Sync & Release
+
+on:
+  schedule:
+    - cron: "0 */6 * * *" # Check upstream every 6 hours
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream anilbeesetti/nextplayer branch or commit to build (default: main)"
+        required: false
+        default: "main"
+      release_tag:
+        description: "Release tag (leave blank to auto-generate v<versionName> or v<versionName>-<shortsha>)"
+        required: false
+        default: ""
+      force:
+        description: "Force rebuild even if this release tag already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: videos-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve upstream ref and check existing releases
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          ref="${INPUT_REF:-main}"
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            latest_ver=$(gh release view --repo anilbeesetti/nextplayer --json tagName -q .tagName || echo "v0.21.0")
+            short_sha=$(gh api "repos/anilbeesetti/nextplayer/commits/${ref}" -q '.sha[0:7]')
+            tag="${latest_ver}-${short_sha}"
+          fi
+
+          should_build=false
+          if [ "$FORCE" = "true" ]; then
+            should_build=true
+          elif ! gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            should_build=true
+          fi
+
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream ref=$ref | tag=$tag | should_build=$should_build"
+
+  build_and_release:
+    name: Build & Publish Videos APKs
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream anilbeesetti/nextplayer (${{ needs.check.outputs.ref }})
+        uses: actions/checkout@v4
+        with:
+          repository: anilbeesetti/nextplayer
+          ref: ${{ needs.check.outputs.ref }}
+
+      - name: Checkout Videos patch overlay
+        uses: actions/checkout@v4
+        with:
+          path: .overlay
+
+      - name: Apply Videos patch overlay
+        run: |
+          bash .overlay/custom/apply.sh .
+          rm -rf .overlay
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Prepare release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          SECRET_KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_PATH="${RUNNER_TEMP}/videos-release.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            echo "KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$SECRET_KS_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$SECRET_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASS" >> "$GITHUB_ENV"
+            echo "Using configured GitHub Secrets release keystore."
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -storepass videosrelease \
+              -alias videos \
+              -keypass videosrelease \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Videos, OU=Android, O=irexanon, C=US"
+            echo "KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=videosrelease" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=videos" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=videosrelease" >> "$GITHUB_ENV"
+            echo "Using generated signing keystore (add KEYSTORE secrets for persistent signing key)."
+          fi
+
+      - name: Build Release APKs
+        run: ./gradlew :app:assembleRelease --console=plain --warning-mode summary -x lint
+
+      - name: Stage release APKs
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          mkdir -p release-out
+          for abi in universal arm64-v8a armeabi-v7a x86_64 x86; do
+            src="app/build/outputs/apk/release/app-${abi}-release.apk"
+            if [ -f "$src" ]; then
+              cp "$src" "release-out/Videos-${TAG}-${abi}.apk"
+            fi
+          done
+          ls -lh release-out/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          name: Videos ${{ needs.check.outputs.tag }}
+          body: |
+            Automated **Videos** release patched cleanly on top of upstream `anilbeesetti/nextplayer` (`${{ needs.check.outputs.ref }}`).
+
+            ### Downloads
+            - **`Videos-${{ needs.check.outputs.tag }}-universal.apk`** — Recommended for all Android devices.
+            - **`Videos-${{ needs.check.outputs.tag }}-arm64-v8a.apk`** — Smaller APK for modern 64-bit ARM devices.
+            - **`Videos-${{ needs.check.outputs.tag }}-armeabi-v7a.apk`** — For older 32-bit ARM devices.
+            - **`Videos-${{ needs.check.outputs.tag }}-x86_64.apk`** / **`x86.apk`** — For x86 emulators & Chromebooks.
+          files: release-out/*.apk
+          make_latest: true
